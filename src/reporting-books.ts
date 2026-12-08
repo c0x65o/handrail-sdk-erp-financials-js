@@ -30,6 +30,7 @@ export type ReportingBookSource = {
   readonly bookId: string;
   readonly sourceId: SourceId;
   readonly sourceRole: ReportingBookSourceRole;
+  readonly allowHistoricalOverlap?: boolean;
   readonly effectiveFrom?: IsoDate;
   readonly effectiveThrough?: IsoDate;
   readonly createdAt: IsoDateTime;
@@ -99,6 +100,7 @@ export type BindReportingBookSourceInput = {
   readonly bookId: string;
   readonly sourceId: SourceId;
   readonly sourceRole: ReportingBookSourceRole;
+  readonly allowHistoricalOverlap?: boolean;
   readonly effectiveFrom?: IsoDate;
   readonly effectiveThrough?: IsoDate;
 };
@@ -355,10 +357,11 @@ async function bindSource(
     ]);
     const result = await client.query(
       `insert into "erp_financials"."reporting_book_sources" (
-  "book_source_id", "tenant_id", "company_id", "book_id", "source_id", "source_role", "effective_from", "effective_through", "created_at"
-) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+  "book_source_id", "tenant_id", "company_id", "book_id", "source_id", "source_role", "effective_from", "effective_through", "created_at", "allow_historical_overlap"
+) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 on conflict ("tenant_id", "company_id", "book_id", "source_id") do update
-set "source_role" = excluded."source_role", "effective_from" = excluded."effective_from", "effective_through" = excluded."effective_through"
+set "source_role" = excluded."source_role", "effective_from" = excluded."effective_from", "effective_through" = excluded."effective_through",
+    "allow_historical_overlap" = excluded."allow_historical_overlap"
 returning *, "effective_from"::text as "effective_from", "effective_through"::text as "effective_through"`,
       [
         bookSourceId,
@@ -369,7 +372,8 @@ returning *, "effective_from"::text as "effective_from", "effective_through"::te
         input.sourceRole,
         input.effectiveFrom,
         input.effectiveThrough,
-        now()
+        now(),
+        input.allowHistoricalOverlap ?? false
       ]
     );
     return reportingBookSourceFromRow(requiredRow(result.rows[0], "reporting book source"));
@@ -487,6 +491,7 @@ function reportingBookSourceFromRow(row: Readonly<Record<string, unknown>>): Rep
     companyId: stringField(row, "company_id"),
     bookId: stringField(row, "book_id"),
     sourceId: stringField(row, "source_id"),
+    allowHistoricalOverlap: row.allow_historical_overlap === true,
     sourceRole: stringField(row, "source_role") as ReportingBookSourceRole,
     ...(effectiveFrom === undefined ? {} : { effectiveFrom }),
     ...(effectiveThrough === undefined ? {} : { effectiveThrough }),

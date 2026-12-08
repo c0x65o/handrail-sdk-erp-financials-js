@@ -7680,7 +7680,7 @@ from (select $7::numeric * $10::integer as n) amount`,
     });
   });
 
-  it("reads both sides of the QuickBooks-to-Spartan cutoff through one reporting book", async () => {
+  async function cutoffBookFixture() {
     await migratePostgresSchema(runner, { appliedByRef: "integration:cutoff-continuity" });
     await seedAccountingScope(pool);
     await pool.query(`
@@ -7699,16 +7699,16 @@ values ('native_customer', 'tenant_1', 'source_2', 'customer:1', 'customer', 'Cu
     const sdk = createErpFinancialsSdk({
       database: runner, tenantId: "tenant_1", companyId: "company_1", bookId: "book_cutoff",
       writeSourceId: "source_2", currencyCode: "USD", postingPolicy: "legacy_unrestricted",
-      now: () => "2026-09-02T12:00:00.000Z"
+      now: () => "2026-12-02T12:00:00.000Z"
     });
     await sdk.books.define({ operation, bookId: "book_cutoff", name: "Cutoff book", baseCurrencyCode: "USD" });
     await sdk.books.bindSource({
       operation, bookId: "book_cutoff", sourceId: "source_1", sourceRole: "historical",
-      effectiveThrough: "2026-08-31"
+      effectiveThrough: "2026-11-30"
     });
     await sdk.books.bindSource({
       operation, bookId: "book_cutoff", sourceId: "source_2", sourceRole: "active",
-      effectiveFrom: "2026-09-01"
+      effectiveFrom: "2026-12-01"
     });
     for (const account of [
       { bookAccountKey: "cash", accountNumber: "1000", name: "Cash", classification: "asset" as const },
@@ -7728,40 +7728,45 @@ values ('native_customer', 'tenant_1', 'source_2', 'customer:1', 'customer', 'Cu
     }
     const qbo = createErpFinancials({
       database: runner, tenantId: "tenant_1", companyId: "company_1", sourceId: "source_1",
-      currencyCode: "USD", postingPolicy: "legacy_unrestricted", now: () => "2026-08-31T23:00:00.000Z"
+      currencyCode: "USD", postingPolicy: "legacy_unrestricted", now: () => "2026-11-30T23:00:00.000Z"
     });
     const native = createErpFinancials({
       database: runner, tenantId: "tenant_1", companyId: "company_1", sourceId: "source_2",
-      currencyCode: "USD", postingPolicy: "legacy_unrestricted", now: () => "2026-09-01T12:00:00.000Z"
+      currencyCode: "USD", postingPolicy: "legacy_unrestricted", now: () => "2026-12-01T12:00:00.000Z"
     });
     await qbo.invoices.create({
-      operation, idempotencyKey: "cutoff-qbo-invoice", date: "2026-08-31", dueDate: "2026-09-30",
+      operation, idempotencyKey: "cutoff-qbo-invoice", date: "2026-11-30", dueDate: "2026-12-31",
       customerId: "customer_1", receivableAccount: { accountId: "account_ar" },
       revenueLines: [{ accountId: "account_income", amount: "100.00" }]
     });
     await qbo.vendorBills.create({
-      operation, idempotencyKey: "cutoff-qbo-bill", date: "2026-08-31", dueDate: "2026-09-30",
+      operation, idempotencyKey: "cutoff-qbo-bill", date: "2026-11-30", dueDate: "2026-12-31",
       vendorId: "vendor_1", payableAccount: { accountId: "account_ap" },
       expenseLines: [{ accountId: "account_cash", amount: "40.00" }]
     });
+    return { sdk, native, operation };
+  }
+
+  it("reads both sides of the QuickBooks-to-Spartan cutoff through one reporting book", async () => {
+    const { sdk, native, operation } = await cutoffBookFixture();
     await expect(native.invoices.create({
       operation: { ...operation, requestId: "cutoff-backdated-native" },
-      idempotencyKey: "cutoff-backdated-native", date: "2026-08-31", dueDate: "2026-09-30",
+      idempotencyKey: "cutoff-backdated-native", date: "2026-11-30", dueDate: "2026-12-31",
       customerId: "native_customer", receivableAccount: { accountId: "native_ar" },
       revenueLines: [{ accountId: "native_income", amount: "1.00" }]
     })).rejects.toThrow("outside every reporting-book window");
     await native.invoices.create({
-      operation, idempotencyKey: "cutoff-native-invoice", date: "2026-09-01", dueDate: "2026-10-01",
+      operation, idempotencyKey: "cutoff-native-invoice", date: "2026-12-01", dueDate: "2027-01-01",
       customerId: "native_customer", receivableAccount: { accountId: "native_ar" },
       revenueLines: [{ accountId: "native_income", amount: "100.00" }]
     });
     await native.vendorBills.create({
-      operation, idempotencyKey: "cutoff-native-bill", date: "2026-09-01", dueDate: "2026-10-01",
+      operation, idempotencyKey: "cutoff-native-bill", date: "2026-12-01", dueDate: "2027-01-01",
       vendorId: "native_vendor", payableAccount: { accountId: "native_ap" },
       expenseLines: [{ accountId: "native_cash", amount: "40.00" }]
     });
 
-    const window = { periodStart: "2026-08-31" as const, periodEnd: "2026-09-01" as const };
+    const window = { periodStart: "2026-11-30" as const, periodEnd: "2026-12-01" as const };
     const ledger = await sdk.queries.listGeneralLedger({ ...window, limit: 100 });
     expect(new Set(ledger.items.map((line) => line.sourceProvenance.sourceId))).toEqual(new Set(["source_1", "source_2"]));
     await expect(sdk.queries.getGeneralLedgerSummary(window)).resolves.toMatchObject({
@@ -7771,26 +7776,72 @@ values ('native_customer', 'tenant_1', 'source_2', 'customer:1', 'customer', 'Cu
     expect(chart.items).toHaveLength(4);
     expect(chart.summary).toMatchObject({ accountCount: "4", debitAmount: "280.00", creditAmount: "280.00", postingCount: "8", trialDebit: "280.00", trialCredit: "280.00" });
     expect(chart.items.find(item => item.bookAccountKey === "receivable")).toMatchObject({ direct: { openingNet: "0.00", closingNet: "200.00", postingCount: "2" } });
-    const afterCutoff = await sdk.queries.getAccountChart({ periodStart: "2026-09-01", periodEnd: "2026-09-01" });
+    const afterCutoff = await sdk.queries.getAccountChart({ periodStart: "2026-12-01", periodEnd: "2026-12-01" });
     expect(afterCutoff.summary).toMatchObject({ debitAmount: "140.00", creditAmount: "140.00", postingCount: "4", trialDebit: "280.00", trialCredit: "280.00" });
     expect(afterCutoff.items.find(item => item.bookAccountKey === "receivable")).toMatchObject({ direct: { openingNet: "100.00", closingNet: "200.00", postingCount: "1" } });
 
     await expect(sdk.queries.getFinancialStatement({ reportName: "profit_and_loss", ...window })).resolves.toMatchObject({
       totals: { income: "200.00" }
     });
-    await expect(sdk.queries.getFinancialStatement({ reportName: "balance_sheet", ...window, asOfDate: "2026-09-01" })).resolves.toMatchObject({
+    await expect(sdk.queries.getFinancialStatement({ reportName: "balance_sheet", ...window, asOfDate: "2026-12-01" })).resolves.toMatchObject({
       reportName: "balance_sheet",
       totals: { difference: "0.00" }
     });
-    await expect(sdk.queries.getFinancialStatement({ reportName: "trial_balance", ...window, asOfDate: "2026-09-01" })).resolves.toMatchObject({
+    await expect(sdk.queries.getFinancialStatement({ reportName: "trial_balance", ...window, asOfDate: "2026-12-01" })).resolves.toMatchObject({
       reportName: "trial_balance"
     });
-    await expect(sdk.queries.getAging({ kind: "receivables", asOfDate: "2026-09-01" })).resolves.toMatchObject({
+    await expect(sdk.queries.getAging({ kind: "receivables", asOfDate: "2026-12-01" })).resolves.toMatchObject({
       totals: { total: "200.00" }
     });
-    await expect(sdk.queries.getAging({ kind: "payables", asOfDate: "2026-09-01" })).resolves.toMatchObject({
+    await expect(sdk.queries.getAging({ kind: "payables", asOfDate: "2026-12-01" })).resolves.toMatchObject({
       totals: { total: "80.00" }
     });
+  });
+
+  it("permits opted-in historical overlap for November postings and December settlement", async () => {
+    const { sdk, operation } = await cutoffBookFixture();
+    const bookId = "book_cutoff";
+    const historical = { operation, bookId, sourceId: "source_1", sourceRole: "historical", effectiveThrough: "2026-11-30" } as const;
+    const active = { operation, bookId, sourceId: "source_2", sourceRole: "active", effectiveFrom: "2026-11-01" } as const;
+    await expect(sdk.books.bindSource(active)).rejects.toThrow("cannot overlap");
+    for (const sourceRole of ["historical", "adjustment"] as const) {
+      await expect(sdk.books.bindSource({ ...historical, sourceRole, allowHistoricalOverlap: true }))
+        .rejects.toMatchObject({ constraint: "reporting_book_sources_historical_overlap_role_check" });
+    }
+    await expect(sdk.books.bindSource({ ...active, allowHistoricalOverlap: true })).resolves.toMatchObject({ allowHistoricalOverlap: true });
+    await expect(sdk.books.bindSource(historical)).resolves.toMatchObject({ allowHistoricalOverlap: false });
+    await expect(sdk.books.bindSource({ ...historical, sourceRole: "active", allowHistoricalOverlap: true })).rejects.toThrow("cannot overlap");
+    await expect(sdk.books.bindSource({ ...active, sourceRole: "historical" })).rejects.toThrow("cannot overlap");
+    await expect(pool.query(`update erp_financials.reporting_book_sources set allow_historical_overlap = false
+      where source_id = 'source_2'`)).rejects.toThrow("cannot overlap");
+    const resolved = await sdk.books.resolve(bookId, "2026-11-30");
+    expect(resolved.sources.map(s => [s.sourceId, s.allowHistoricalOverlap]).sort()).toEqual([["source_1", false], ["source_2", true]]);
+
+    const invoice = await sdk.commands.invoices.create({ operation, idempotencyKey: "late-invoice", date: "2026-11-01", dueDate: "2026-12-31",
+      customerId: "native_customer", receivableAccount: { accountId: "native_ar" }, revenueLines: [{ accountId: "native_income", amount: "30.00" }] });
+    const bill = await sdk.commands.vendorBills.create({ operation, idempotencyKey: "late-bill", date: "2026-11-30", dueDate: "2026-12-31",
+      vendorId: "native_vendor", payableAccount: { accountId: "native_ap" }, expenseLines: [{ accountId: "native_cash", amount: "20.00" }] });
+    await sdk.commands.journalEntries.post({ operation, idempotencyKey: "late-journal", date: "2026-11-15",
+      lines: [{ accountId: "native_cash", debit: "5.00" }, { accountId: "native_income", credit: "5.00" }] });
+
+    const date = "2026-12-01";
+    const receipt = await sdk.commands.customerPayments.record({ operation, idempotencyKey: "dec-receipt", date, customerId: "native_customer",
+      amount: "30.00", receivableAccount: { accountId: "native_ar" }, cashAccount: { accountId: "native_cash" } });
+    const payment = await sdk.commands.billPayments.record({ operation, idempotencyKey: "dec-payment", date, vendorId: "native_vendor",
+      amount: "20.00", payableAccount: { accountId: "native_ap" }, cashAccount: { accountId: "native_cash" } });
+    for (const [applicationType, source, target, amount] of [
+      ["customer_payment_to_invoice", receipt, invoice, "30.00"], ["bill_payment_to_bill", payment, bill, "20.00"]
+    ] as const) {
+      await sdk.commands.paymentApplications.apply({ operation, idempotencyKey: applicationType, applicationDate: date, applicationType,
+        sourceDocumentId: source.documentId, targetDocumentId: target.documentId, expectedSourceVersion: source.version, expectedTargetVersion: target.version, amount });
+      expect((await sdk.queries.getOperationalDocument(target.documentId)).openAmount).toBe("0.00");
+    }
+
+    const november = { periodStart: "2026-11-01", periodEnd: "2026-11-30" };
+    await expect(sdk.queries.getGeneralLedgerSummary(november)).resolves.toMatchObject({ postingCount: 10, totalDebits: "195.00", totalCredits: "195.00" });
+    await expect(sdk.queries.getFinancialStatement({ ...november, reportName: "profit_and_loss" })).resolves.toMatchObject({ totals: { netIncome: "135.00" } });
+    await expect(sdk.queries.getFinancialStatement({ ...november, reportName: "balance_sheet" })).resolves.toMatchObject({ totals: { assets: "195.00", liabilities: "60.00", equity: "135.00" } });
+    await expect(sdk.queries.getFinancialStatement({ ...november, reportName: "trial_balance" })).resolves.toMatchObject({ totals: { debits: "195.00", credits: "195.00" } });
   });
 
   it("upgrades a real v6 database through the scoped v7 migration before continuing", async () => {

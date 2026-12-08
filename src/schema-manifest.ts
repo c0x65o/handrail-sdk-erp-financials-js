@@ -62,7 +62,7 @@ export type PostgresTableManifest = {
 
 export type PostgresSchemaManifest = {
   readonly manifestVersion: "2026-10-31.provider-application-refresh";
-  readonly schemaVersion: 65;
+  readonly schemaVersion: 66;
   readonly dialect: "postgres";
   readonly namespace: "erp_financials";
   readonly requiredTriggers: readonly PostgresTriggerManifest[];
@@ -153,7 +153,7 @@ const table = (
 
 export const POSTGRES_CANONICAL_SCHEMA_MANIFEST: PostgresSchemaManifest = {
   manifestVersion: "2026-10-31.provider-application-refresh",
-  schemaVersion: 65,
+  schemaVersion: 66,
   dialect: "postgres",
   namespace: "erp_financials",
   requiredTriggers: [
@@ -316,7 +316,7 @@ export const POSTGRES_CANONICAL_SCHEMA_MANIFEST: PostgresSchemaManifest = {
       table: "reporting_book_sources",
       timing: "before",
       events: ["insert", "update"],
-      updateColumns: ["tenant_id", "company_id", "book_id", "source_role", "effective_from", "effective_through"],
+      updateColumns: ["tenant_id", "company_id", "book_id", "source_role", "effective_from", "effective_through", "allow_historical_overlap"],
       functionName: "reject_overlapping_primary_book_source"
     },
     {
@@ -2302,9 +2302,11 @@ function sdkV1Tables(): readonly PostgresTableManifest[] {
         text("source_role"),
         date("effective_from", true),
         date("effective_through", true),
-        timestamp("created_at")
+        timestamp("created_at"),
+        { ...bool("allow_historical_overlap"), defaultSql: "false" }
       ],
       [
+        { name: "reporting_book_sources_historical_overlap_role_check", sql: "not allow_historical_overlap or source_role = 'active'" },
         { name: "reporting_book_sources_role_check", sql: "source_role in ('historical', 'active', 'adjustment')" },
         {
           name: "reporting_book_sources_window_check",

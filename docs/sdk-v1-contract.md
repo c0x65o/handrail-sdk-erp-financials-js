@@ -61,9 +61,15 @@ await sdk.books.bindSource({
 });
 ```
 
-Historical and active primary-source windows cannot overlap. Adjustment sources
-may overlap by design. Reads filter every fact through the effective source
-window, which prevents a QuickBooks-to-native cutover from double counting.
+By default, primary-source windows must be disjoint. To post late native entries
+after a cutover, bind the active source with `allowHistoricalOverlap: true` and
+set its `effectiveFrom` to the earliest allowed posting date. Keep the historical
+source's `effectiveThrough` at the cutoff. Include the opt-in on every rebind
+that retains the overlap. Two active windows or two historical windows must
+still be disjoint. Adjustment sources may overlap by design.
+
+Reports match each posting to its own source and dates. Record only entries
+missing from the frozen history when posting natively into the overlap.
 
 ## Book identity versus source provenance
 
