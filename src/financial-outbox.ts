@@ -9,6 +9,17 @@ import type { PostgresQueryClient } from "./postgres-storage.js";
 
 export const FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES = 4096;
 
+export function boundedOutboxIds(
+  basePayload: Readonly<Record<string, JsonValue>>,
+  field: string,
+  ids: readonly string[]
+): JsonValue {
+  const inlinePayload = { ...basePayload, [`${field}Ids`]: ids };
+  return Buffer.byteLength(JSON.stringify(inlinePayload), "utf8") <= FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES
+    ? inlinePayload
+    : { ...basePayload, [`${field}Count`]: ids.length, [`${field}IdsOmitted`]: true };
+}
+
 export type FinancialOutboxStatus = "pending" | "processing" | "published" | "failed";
 
 export type FinancialOutboxEvent = {

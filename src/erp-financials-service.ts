@@ -17,7 +17,7 @@ import { createPostgresStorageAdapter } from "./postgres-storage.js";
 import { appendFinancialLifecycleEvent, assertFinancialOperationContext } from "./financial-lifecycle.js";
 import { assertPostingDateAllowed, createFiscalPeriodService } from "./fiscal-periods.js";
 import { ErpFinancialsError } from "./sdk-errors.js";
-import { appendFinancialOutboxEvent, FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES } from "./financial-outbox.js";
+import { appendFinancialOutboxEvent, boundedOutboxIds, FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES } from "./financial-outbox.js";
 import { normalizeCommercialDocumentLine } from "./commercial-lines.js";
 import { projectCashBasisApplication } from "./accounting-basis-projection.js";
 
@@ -1320,10 +1320,9 @@ async function upsertAccountTree(
       aggregateType: "account_hierarchy",
       aggregateId: context.sourceId,
       idempotencyKey: `account-hierarchy:${input.operation.requestId}`,
-      payload: {
-        accountIds: accounts.map((account) => account.accountId),
+      payload: boundedOutboxIds({
         snapshotsMarkedStale
-      }
+      }, "account", accounts.map((account) => account.accountId))
     });
 
     return {
@@ -1454,12 +1453,7 @@ for key share`,
       postingDate: journal.date,
       transactionId: identities.transactionId
     };
-    const inlinePayload = { ...ledgerPayload, postingIds: identities.postingIds };
-    // Preserve existing small-event payloads. Large journals publish a complete
-    // locator plus explicit omission metadata, never a truncated list of facts.
-    const payload = Buffer.byteLength(JSON.stringify(inlinePayload), "utf8") <= FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES
-      ? inlinePayload
-      : { ...ledgerPayload, postingCount: identities.postingIds.length, postingIdsOmitted: true };
+    const payload = boundedOutboxIds(ledgerPayload, "posting", identities.postingIds);
     await appendServiceOutboxEvent(client, context, {
       eventType: "ledger.posted",
       aggregateType: journal.lifecycleAggregateType,
@@ -2645,11 +2639,10 @@ returning "version"`,
     aggregateType: "bill_payment",
     aggregateId: instruction.billPaymentId,
     idempotencyKey: `bill-payment:${lifecycleIdempotencyKey}:outbox:cleared`,
-    payload: {
-      applicationIds: materialized.applications.map((application) => application.applicationId),
+    payload: boundedOutboxIds({
       billPaymentId: instruction.billPaymentId,
       transactionId: materialized.payment.journal.transactionId
-    }
+    }, "application", materialized.applications.map((application) => application.applicationId))
   });
   return {
     ...materialized,
@@ -4080,14 +4073,13 @@ returning *`,
       aggregateType: "subledger_application",
       aggregateId: applicationId,
       idempotencyKey: `subledger-application:${input.idempotencyKey}:outbox:applied`,
-      payload: {
+      payload: boundedOutboxIds({
         amount,
         applicationId,
         applicationType: input.applicationType,
         sourceDocumentId: input.sourceDocumentId,
-        targetDocumentId: input.targetDocumentId,
-        cashBasisPostingIds
-      }
+        targetDocumentId: input.targetDocumentId
+      }, "cashBasisPosting", cashBasisPostingIds)
     });
     return applicationResult(row, "applied");
   });
@@ -4294,7 +4286,7 @@ returning *`,
       aggregateType: "subledger_application",
       aggregateId: input.applicationId,
       idempotencyKey: `subledger-application:${input.applicationId}:outbox:${status}:v${String(currentVersion)}`,
-      payload: { applicationId: input.applicationId, cashBasisPostingIds, effectiveDate: input.effectiveDate, priorVersion: currentVersion, status }
+      payload: boundedOutboxIds({ applicationId: input.applicationId, effectiveDate: input.effectiveDate, priorVersion: currentVersion, status }, "cashBasisPosting", cashBasisPostingIds)
     });
     return withRetained(applicationResult(row, status));
   });
@@ -5822,11 +5814,10 @@ returning "version"`,
       aggregateType: "bill_payment",
       aggregateId: input.billPaymentId,
       idempotencyKey: `bill-payment:${input.idempotencyKey}:outbox:compensated`,
-      payload: {
+      payload: boundedOutboxIds({
         billPaymentId: input.billPaymentId,
-        endedApplicationIds: endedApplications.map((application) => application.applicationId),
         reversalTransactionId: voided.reversal.transactionId
-      }
+      }, "endedApplication", endedApplications.map((application) => application.applicationId))
     });
     return {
       ...voided,

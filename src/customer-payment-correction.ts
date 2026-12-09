@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { assertNoCredentialKeys } from "./canonical-model.js";
 import { appendFinancialLifecycleEvent } from "./financial-lifecycle.js";
 import { assertPostingDateAllowed } from "./fiscal-periods.js";
-import { appendFinancialOutboxEvent } from "./financial-outbox.js";
+import { appendFinancialOutboxEvent, FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES } from "./financial-outbox.js";
 import { ErpFinancialsError } from "./sdk-errors.js";
 import type { DimensionRef } from "./canonical-model.js";
 import type { FinancialOperationContext } from "./financial-lifecycle.js";
@@ -119,6 +119,15 @@ function stable(value: unknown): string {
 }
 function nonempty(value: unknown): asserts value is string { if (typeof value !== "string" || !value.trim())
   fail("Missing correction evidence or command field"); }
+function matchesCashPostingReceipt(receipt: Row, postings: readonly Row[]): boolean {
+  const ids = receipt.cashBasisPostingIds;
+  if (receipt.cashBasisPostingIdsOmitted === true)
+    return ids === undefined && receipt.cashBasisPostingCount === postings.length;
+  const canonicalIds = new Set(postings.map(p => p.posting_id));
+  return isStringArray(ids) && receipt.cashBasisPostingIdsOmitted === undefined && receipt.cashBasisPostingCount === undefined
+    && ids.length === postings.length && new Set(ids).size === ids.length && ids.every(id => canonicalIds.has(id));
+}
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
@@ -351,29 +360,27 @@ function correctionService(context: Context, post: (client: PostgresQueryClient,
         and source_id=$3 and aggregate_type='subledger_application' and aggregate_id=$4 order by event_type for share`, [...scope, id])).rows;
       const recognized = outbox.find(e => e.event_type === "subledger_application.applied"), reversed = outbox.find(e => e.event_type === `subledger_application.${status}`);
       const recognition = recognized?.payload as Row | undefined, undo = reversed?.payload as Row | undefined;
-      const originalIds = recognition?.cashBasisPostingIds, reversalIds = undo?.cashBasisPostingIds;
       if (outbox.length !== 2 || outbox.some(e => e.book_id !== (context.bookId ?? null))
         || recognition?.applicationId !== id || recognition.sourceDocumentId !== request.paymentId
         || recognition.targetDocumentId !== application.target_document_id || recognition.applicationType !== application.application_type
         || recognition.amount !== money(application.applied_amount) || undo?.applicationId !== id
-        || undo.effectiveDate !== reversal.effectiveDate || undo.priorVersion !== reversal.priorVersion || undo.status !== status
-        || !isStringArray(originalIds) || !isStringArray(reversalIds) || originalIds.length < 2 || originalIds.length !== reversalIds.length
-        || new Set([...originalIds, ...reversalIds]).size !== originalIds.length * 2)
+        || undo.effectiveDate !== reversal.effectiveDate || undo.priorVersion !== reversal.priorVersion || undo.status !== status)
         fail("Released receipt requires complete cash posting receipts in the original book");
-      const postingIds = [...originalIds, ...reversalIds];
+      const recognizePrefix = `cash-application:${id}:recognize:`, reversePrefix = `cash-application:${id}:reverse:`;
       const postings = (await client.query(`select *, posting_date::text as posting_date from erp_financials.ledger_postings
-        where tenant_id=$1 and source_id=$2 and (posting_id=any($3::text[])
-          or starts_with(source_posting_id,$4) or starts_with(source_posting_id,$5)) order by posting_id for share`,
-        [context.tenantId, context.sourceId, postingIds, `cash-application:${id}:recognize:`, `cash-application:${id}:reverse:`])).rows;
-      if (postings.length !== postingIds.length || postings.some(p => !postingIds.includes(String(p.posting_id))
-        || p.transaction_id !== invoice.transaction_id || p.accounting_basis !== "cash" || p.currency_code !== context.currencyCode))
+        where tenant_id=$1 and source_id=$2 and (starts_with(source_posting_id,$3) or starts_with(source_posting_id,$4))
+        order by posting_id for share`, [context.tenantId, context.sourceId, recognizePrefix, reversePrefix])).rows;
+      const originals = postings.filter(p => String(p.source_posting_id).startsWith(recognizePrefix));
+      const reversals = postings.filter(p => String(p.source_posting_id).startsWith(reversePrefix));
+      if (originals.length < 2 || originals.length !== reversals.length
+        || !matchesCashPostingReceipt(recognition, originals) || !matchesCashPostingReceipt(undo, reversals)
+        || postings.some(p => p.transaction_id !== invoice.transaction_id || p.accounting_basis !== "cash" || p.currency_code !== context.currencyCode))
         fail("Released receipt cash postings do not match the exact invoice allocation");
-      const originals = postings.filter(p => originalIds.includes(String(p.posting_id))), reversals = postings.filter(p => reversalIds.includes(String(p.posting_id)));
+      const unmatched = new Map(reversals.map(p => [p.source_posting_id, p]));
       for (const entry of originals) {
-        const source = String(entry.source_posting_id), prefix = `cash-application:${id}:recognize:`;
-        const matches = reversals.filter(p => p.source_posting_id === source.replace(prefix, `cash-application:${id}:reverse:`));
-        const reverse = matches[0];
-        if (!source.startsWith(prefix) || matches.length !== 1 || !reverse
+        const reverseId = reversePrefix + String(entry.source_posting_id).slice(recognizePrefix.length);
+        const reverse = unmatched.get(reverseId);
+        if (!reverse || !unmatched.delete(reverseId)
           || entry.posting_date !== original.applicationDate || reverse.posting_date !== reversal.effectiveDate
           || minor(entry.debit_amount) < 0n || minor(entry.credit_amount) < 0n
           || (minor(entry.debit_amount) > 0n) === (minor(entry.credit_amount) > 0n)
@@ -513,7 +520,16 @@ function correctionService(context: Context, post: (client: PostgresQueryClient,
         await client.query("select set_config('erp_financials.application_balance_update','off',true)");
         const result: VoidAndUnapplyCustomerPaymentResult = { replayPolicy: "preserve_corrected_payment", status: "voided", correctionId, paymentId: request.paymentId, sourceVersion: state.evidence.sourceVersion, endedApplicationIds, reopenedInvoiceIds, reversalTransactionIds, basisReversals, lifecycleEventId: event.eventId };
         await client.query(`insert into erp_financials.customer_payment_corrections(correction_id,tenant_id,company_id,source_id,payment_id,source_version,idempotency_key,command_checksum,result,lifecycle_event_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)`, [correctionId, ...scope, request.paymentId, state.evidence.sourceVersion, request.idempotencyKey, commandChecksum, JSON.stringify(result), event.eventId]);
-        await appendFinancialOutboxEvent(client, { tenantId: context.tenantId, companyId: context.companyId, sourceId: context.sourceId, ...(context.bookId ? { bookId: context.bookId } : {}), eventType: "subledger_document.customer_payment.voided", aggregateType: "customer_payment", aggregateId: request.paymentId, idempotencyKey: correctionId, payload: result, availableAt: context.now() });
+        const { endedApplicationIds: endedIds, reopenedInvoiceIds: reopenedIds, ...receiptFields } = result;
+        const outboxPayload = Buffer.byteLength(JSON.stringify(result), "utf8") <= FINANCIAL_OUTBOX_MAX_PAYLOAD_BYTES
+          ? result
+          : { ...receiptFields,
+              endedApplicationCount: endedIds.length, endedApplicationIdsOmitted: true,
+              reopenedInvoiceCount: reopenedIds.length, reopenedInvoiceIdsOmitted: true,
+              basisReversals: basisReversals.map(({basis, reversalTransactionId, originalTransactionIds}) => ({
+                basis, reversalTransactionId, originalTransactionCount: originalTransactionIds.length, originalTransactionIdsOmitted: true
+              })) };
+        await appendFinancialOutboxEvent(client, { tenantId: context.tenantId, companyId: context.companyId, sourceId: context.sourceId, ...(context.bookId ? { bookId: context.bookId } : {}), eventType: "subledger_document.customer_payment.voided", aggregateType: "customer_payment", aggregateId: request.paymentId, idempotencyKey: correctionId, payload: outboxPayload, availableAt: context.now() });
         return result;
       });
     }

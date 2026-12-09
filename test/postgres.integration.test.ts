@@ -1499,10 +1499,10 @@ describeIntegration("ERP Financials real PostgreSQL", () => {
     await expect(sdk.commands.customerPayments.voidAndUnapply({...input,approvalRef:"different"})).rejects.toMatchObject({code:"idempotency_conflict"});
     await expect(sdk.commands.customerPayments.record({...receiptInput,idempotencyKey:"native-void:replacement"})).resolves.toMatchObject({openAmount:"10.00"});
   });
-  it.each(["unapply", "void"] as const)("native released receipt void preserves %s history and reverses only receipt cash", async action => {
+  it.each([["unapply", 1], ["void", 1], ["unapply", 140], ["void", 140]] as const)("native released receipt preserves %s history for a %i-line invoice", async (action, lineCount) => {
     const {sdk,command,operation,receipt} = await nativeVoidFixture();
-    const invoice = await sdk.commands.invoices.create({operation,idempotencyKey:"released:invoice",customerId:"customer_1",date:"2026-08-01",dueDate:"2026-08-31",receivableAccount:{accountId:"account_ar"},revenueLines:[{accountId:"account_income",amount:"10.00"}]});
-    const applied = await sdk.commands.paymentApplications.apply({operation,idempotencyKey:"released:apply",applicationType:"customer_payment_to_invoice",sourceDocumentId:receipt.documentId,targetDocumentId:invoice.documentId,amount:"4.00",applicationDate:"2026-08-02",expectedSourceVersion:1,expectedTargetVersion:1});
+    const invoice = await sdk.commands.invoices.create({operation,idempotencyKey:"released:invoice",customerId:"customer_1",date:"2026-08-01",dueDate:"2026-08-31",receivableAccount:{accountId:"account_ar"},revenueLines:Array.from({length:lineCount}, () => ({accountId:"account_income",amount:lineCount === 1 ? "10.00" : "0.05"}))});
+    const applied = await sdk.commands.paymentApplications.apply({operation,idempotencyKey:"released:apply",applicationType:"customer_payment_to_invoice",sourceDocumentId:receipt.documentId,targetDocumentId:invoice.documentId,amount:lineCount === 1 ? "4.00" : "7.00",applicationDate:"2026-08-02",expectedSourceVersion:1,expectedTargetVersion:1});
     const released = {...command,origin:"native_released" as const};
     await expect(sdk.commands.customerPayments.previewVoidAndUnapply(released)).rejects.toThrow("wholly unused");
     await sdk.commands.paymentApplications[action]({operation,applicationId:applied.applicationId,expectedVersion:1,effectiveDate:"2026-08-03"});
@@ -1510,6 +1510,23 @@ describeIntegration("ERP Financials real PostgreSQL", () => {
     await expect(sdk.commands.customerPayments.previewVoidAndUnapply({...released,date:"2026-08-02"})).rejects.toThrow("lifecycle evidence");
     const history = (await pool.query(`select * from erp_financials.subledger_applications where subledger_application_id=$1`,[applied.applicationId])).rows;
     const cash = (await pool.query(`select * from erp_financials.ledger_postings where transaction_id=$1 order by posting_id`,[invoice.journal.transactionId])).rows;
+    const events = (await pool.query(`select event_type, payload from erp_financials.financial_outbox
+      where aggregate_type='subledger_application' and aggregate_id=$1`, [applied.applicationId])).rows;
+    expect(events).toHaveLength(2);
+    for (const event of events) {
+      const phase = event.event_type === "subledger_application.applied" ? "recognize" : "reverse";
+      const ids = cash.filter(row => row.source_posting_id.startsWith(`cash-application:${applied.applicationId}:${phase}:`)).map(row => row.posting_id);
+      expect(ids).toHaveLength(lineCount + 1);
+      expect(Buffer.byteLength(JSON.stringify(event.payload), "utf8")).toBeLessThanOrEqual(4096);
+      if (lineCount === 140) {
+        expect(event.payload).toMatchObject({cashBasisPostingCount:141, cashBasisPostingIdsOmitted:true});
+        expect(event.payload.cashBasisPostingIds).toBeUndefined();
+      } else {
+        expect([...event.payload.cashBasisPostingIds].sort()).toEqual(ids.sort());
+        expect(event.payload.cashBasisPostingCount).toBeUndefined();
+        expect(event.payload.cashBasisPostingIdsOmitted).toBeUndefined();
+      }
+    }
     const preview = await sdk.commands.customerPayments.previewVoidAndUnapply(released);
     expect(preview.postingIds).toHaveLength(4);
     const input = {...released,confirmation:preview.confirmation,approvalRef:"released:approved"};
@@ -1523,7 +1540,7 @@ describeIntegration("ERP Financials real PostgreSQL", () => {
     const sums=await pool.query<{accounting_basis:string;net:string}>(`select accounting_basis,sum(debit_amount-credit_amount)::text as net from erp_financials.ledger_postings where transaction_id=any($1::text[]) and account_id='account_cash' group by accounting_basis`,[ids]);
     expect(sums.rows).toHaveLength(2);expect(sums.rows.every(r=>Number(r.net)===0)).toBe(true);
   });
-  it.each(["missing-posting", "wrong-account", "wrong-book"] as const)("native released receipt rejects %s evidence without financial writes", async fault => {
+  it.each(["missing-posting", "wrong-account", "wrong-book", "wrong-recognition-count", "wrong-reversal-count"] as const)("native released receipt rejects %s evidence without financial writes", async fault => {
     const {sdk,options,command,operation,receipt} = await nativeVoidFixture();
     const invoice=await sdk.commands.invoices.create({operation,idempotencyKey:"fault:invoice",customerId:"customer_1",date:"2026-08-01",dueDate:"2026-08-31",receivableAccount:{accountId:"account_ar"},revenueLines:[{accountId:"account_income",amount:"10.00"}]});
     const applied=await sdk.commands.paymentApplications.apply({operation,idempotencyKey:"fault:apply",applicationType:"customer_payment_to_invoice",sourceDocumentId:receipt.documentId,targetDocumentId:invoice.documentId,amount:"10.00",applicationDate:"2026-08-02",expectedSourceVersion:1,expectedTargetVersion:1});
@@ -1534,6 +1551,15 @@ describeIntegration("ERP Financials real PostgreSQL", () => {
       if(sql.includes("starts_with(source_posting_id")){
         if(fault==="missing-posting"){injected=true;return {...result,rows:result.rows.slice(1)};}
         if(fault==="wrong-account"){injected=true;return {...result,rows:result.rows.map(row=>String(row.source_posting_id).includes(":reverse:")?{...row,account_id:"wrong-account"}:row)};}
+      }
+      if ((fault === "wrong-recognition-count" || fault === "wrong-reversal-count") && sql.includes("aggregate_type='subledger_application'")) {
+        const phase = fault === "wrong-recognition-count" ? "applied" : "unapplied";
+        injected = true;
+        return {...result, rows:result.rows.map(row => {
+          if (row.event_type !== `subledger_application.${phase}`) return row;
+          const {cashBasisPostingIds, ...base} = row.payload as Record<string, unknown> & {cashBasisPostingIds: string[]};
+          return {...row, payload:{...base, cashBasisPostingCount:cashBasisPostingIds.length + 1, cashBasisPostingIdsOmitted:true}};
+        })};
       }
       if(fault==="wrong-book" && sql.includes("aggregate_type='subledger_application'")){injected=true;return {...result,rows:result.rows.map(row=>({...row,book_id:"wrong-book"}))};}
       return result;
